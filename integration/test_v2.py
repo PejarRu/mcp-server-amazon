@@ -63,7 +63,7 @@ class V2Tests(unittest.TestCase):
   d=s.delivery_fields(html('<div id="deliveryBlockMessage">Envío por 3,99 €</div>'))
   self.assertEqual(d["shipping_cost"]["amount"],3.99)
  def test_prime_filter(self):
-  with patch.object(s,"search_page",return_value={"status":"ok","items":[{"price":None,"prime_eligible":True,"rating":4.5},{"price":None,"prime_eligible":None,"rating":4.5}],"has_next":False}):
+  with patch.object(s,"search_page",return_value={"status":"ok","items":[{"asin":"B012345678","price":None,"prime_eligible":True,"rating":4.5},{"asin":"B012345679","price":None,"prime_eligible":None,"rating":4.5}],"has_next":False}):
    self.assertEqual(s.search_products("test",prime_only=True)["returned_items"],1)
  def test_js_render_only_after_success(self):
   with patch.object(s,"fetch",return_value=html("<noscript>Enable JavaScript</noscript>")),patch.object(s,"render_public",return_value=html('<div data-component-type="s-search-result" data-asin="B012345678"><h2>Cable</h2></div>')) as render:
@@ -95,5 +95,65 @@ class V2Tests(unittest.TestCase):
   with patch.object(s,"authenticated_page",return_value=html('<input id="ASIN" value="B012345678"><span id="productTitle">Cable</span>')) as f:
    a=s.get_product_details("B012345678",personalized=True);b=s.get_product_details("B012345678",personalized=True)
    self.assertTrue(a["personalized"]);self.assertFalse(b["cached"]);self.assertEqual(f.call_count,2);self.assertEqual(len(s._cache),0)
+class V21Tests(unittest.TestCase):
+ def setUp(self):s._cache.clear();s._blocked_until=0
+ def tearDown(self):s._cache.clear();s._blocked_until=0
+ def test_reported_false_reviews(self):
+  for price in ("19,67 €","19,15 €","36,49 €","58,19 €"):
+   h=html('<div data-component-type="s-search-result" data-asin="B012345678"><h2>Producto</h2><span class="s-underline-text">'+price+'</span><span class="a-price"><span class="a-offscreen">'+price+'</span></span></div>')
+   d=s.parse_search(h)[0];self.assertIsNone(d["review_count"]);self.assertIsNotNone(d["price"])
+ def test_review_label(self):
+  self.assertEqual(s.review_count(html('<span aria-label="1.967 valoraciones"></span>')),1967)
+  self.assertEqual(s.review_count(html('<a href="/product-reviews/B012345678">1,967</a>')),1967)
+  self.assertIsNone(s.review_count(html('<span aria-label="4,7 de 5 estrellas"></span><span class="s-underline-text">58,19 €</span>')))
+  self.assertIsNone(s.review_count(html('<span aria-label="19,67 valoraciones"></span>')))
+ def test_conflicting_reviews(self):
+  self.assertIsNone(s.review_count(html('<span aria-label="123 reseñas"></span><span aria-label="456 valoraciones"></span>')))
+ def test_rating(self):
+  self.assertEqual(s.rating_value(html('<span class="a-icon-alt">4,7 de 5 estrellas</span>')),4.7)
+  self.assertIsNone(s.rating_value(html('<span class="a-icon-alt">50 €</span>')))
+ def test_search_delivery_evidence(self):
+  h=html('<div data-component-type="s-search-result" data-asin="B012345678"><h2>Cable</h2><div data-cy="delivery-recipe"><span data-csa-c-delivery-price="3,99 €" data-csa-c-delivery-time="lunes">Entrega</span></div></div>')
+  d=s.parse_search(h)[0];self.assertEqual(d["shipping_cost"]["amount"],3.99);self.assertEqual(d["delivery_date_text"],"lunes");self.assertFalse(d["offer_verified"]);self.assertIsNone(d["total_cost"])
+ def test_import_evidence(self):
+  d=s.import_evidence(html('<div id="importFees_feature_div">Depósito de tasas de importación 7,99 €</div>'))
+  self.assertEqual(d["import_fees"]["amount"],7.99)
+  self.assertIsNone(s.import_evidence(html('<div>Vendido por China</div>'))["import_fees"])
+ def test_total_not_inferred(self):
+  price={"amount":10,"currency":"EUR"}
+  self.assertIsNone(s.cost_fields(price,price,None)["total_cost"])
+  self.assertEqual(s.cost_fields(price,price,price,True)["total_cost"]["amount"],30)
+ def test_multipage_dedup(self):
+  def row(a):return {"asin":a,"price":{"amount":5},"prime_eligible":None,"rating":None}
+  with patch.object(s,"search_page",side_effect=[{"status":"ok","items":[row("B012345678")],"has_next":True,"observed_page":1},{"status":"ok","items":[row("B012345678"),row("B012345679")],"has_next":False,"observed_page":2}]) as f:
+   d=s.search_products("test",limit=10);self.assertEqual(d["returned_items"],2);self.assertEqual(d["pages_fetched"],2);self.assertTrue(d["complete"]);self.assertEqual(f.call_count,2)
+ def test_partial_on_block(self):
+  with patch.object(s,"search_page",side_effect=[{"status":"ok","items":[{"asin":"B012345678","price":None,"prime_eligible":None,"rating":None}],"has_next":True},s.Failure("upstream_rate_limited",retry_after_seconds=120)]):
+   d=s.search_products("test",limit=5);self.assertEqual(d["status"],"partial");self.assertEqual(d["returned_items"],1);self.assertFalse(d["complete"]);self.assertEqual(d["upstream_error"]["retry_after_seconds"],120)
+ def test_repeat_page(self):
+  d={"status":"ok","items":[{"asin":"B012345678","price":None,"prime_eligible":None,"rating":None}],"has_next":True}
+  with patch.object(s,"search_page",return_value=d) as f:
+   r=s.search_products("test",limit=5);self.assertEqual(r["reason"],"repeated_page");self.assertEqual(r["returned_items"],1);self.assertEqual(f.call_count,2)
+ def test_unverified_pagination(self):
+  d=s.parse_search_page(html('<div data-component-type="s-search-result" data-asin="B012345678"><h2>Cable</h2></div>'))
+  self.assertIsNone(d["has_next"])
+ def test_missing_session_reason(self):
+  with tempfile.TemporaryDirectory() as d:
+   with self.assertRaises(s.Failure) as e:s.load_cookies(Path(d)/"missing")
+   self.assertEqual(e.exception.details["reason"],"credentials_file_missing")
+ def test_product_review_scope(self):
+  h=html('<input id="ASIN" value="B012345678"><span id="productTitle">Cable</span><div id="averageCustomerReviews"><span id="acrCustomerReviewText">123 valoraciones</span></div><div aria-label="456 valoraciones"></div>')
+  self.assertEqual(s.parse_product(h,"B012345678")["review_count"],123)
+ def test_search_seller_explicit(self):
+  h=html('<div data-component-type="s-search-result" data-asin="B012345678"><h2>Cable</h2><div data-cy="seller-recipe">Vendido por Tienda X</div><div data-cy="availability-recipe">En stock</div></div>')
+  d=s.parse_search(h)[0];self.assertEqual(d["seller"],"Tienda X");self.assertIsNone(d["ships_from"]);self.assertEqual(d["availability"],"En stock")
+ def test_import_not_double_counted(self):
+  p={"amount":10,"currency":"EUR"}
+  self.assertIsNone(s.cost_fields(p,p,p)["total_cost"])
+  self.assertEqual(s.cost_fields(p,p,p,False)["total_cost"]["amount"],20)
+ def test_retry_after(self):
+  self.assertEqual(s.retry_seconds("7200"),7200)
+  self.assertEqual(s.retry_seconds("invalid"),120)
+  self.assertEqual(s.retry_seconds("1"),30)
 if __name__=="__main__":unittest.main(verbosity=2)
 
