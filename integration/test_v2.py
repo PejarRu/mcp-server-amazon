@@ -225,5 +225,14 @@ class LiveBrowserTests(unittest.TestCase):
   self.assertTrue(permitted("GET","https://www.amazon.es/gp/cart/view.html",True,"document"))
   for method,url,nav,res in [("POST","https://www.amazon.es/gp/cart/view.html",False,"xhr"),("GET","https://www.amazon.es/checkout",True,"document"),("GET","https://www.amazon.es.evil.test/gp/cart/view.html",True,"document"),("GET","https://www.amazon.es/gp/cart/view.html",False,"xhr")]:
    self.assertFalse(permitted(method,url,nav,res))
+class AsyncMCPTests(unittest.IsolatedAsyncioTestCase):
+ async def test_browser_tool_off_event_loop(self):
+  import asyncio
+  def offline_browser(jar):
+   with self.assertRaises(RuntimeError):asyncio.get_running_loop()
+   return {"status":"ok","authenticated":True,"complete":True}
+  with patch.dict(s.os.environ,{"AMAZON_CART_SOURCE":"browser"}),patch.object(s,"load_cookies",return_value=[]),patch.object(s,"schedule"),patch.object(s,"browser_read_cart",side_effect=offline_browser):
+   self.assertEqual((await s.view_cart_tool())["status"],"ok")
+   self.assertTrue((await s.login_status_tool())["authenticated"])
 if __name__=="__main__":unittest.main(verbosity=2)
 
