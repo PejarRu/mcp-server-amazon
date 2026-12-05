@@ -1,12 +1,12 @@
 """Read-only Amazon Spain MCP; parser design adapted from rigwild/justinritchie mcp-server-amazon (MIT).
-Uses user-authorized Cookie-Editor JSON, never writes it. No browser or checkout automation.
+Uses user-authorized Cookie-Editor JSON, never writes it. Optional sandboxed public-page rendering; no checkout automation.
 """
 import os,json,re,math,hmac,logging,time,threading,copy
 from collections import OrderedDict
 from datetime import datetime,timezone
 from pathlib import Path
 from http.cookiejar import Cookie,CookieJar
-from urllib.parse import urljoin,urlsplit
+from urllib.parse import urljoin,urlsplit,urlencode
 from typing import Any
 import httpx,uvicorn
 from bs4 import BeautifulSoup
@@ -56,7 +56,8 @@ def cooldown(status,seconds=120):
     global _blocked_until,_block_status
     _blocked_until=time.monotonic()+max(30,min(3600,seconds));_block_status=status
 def inspect_page(soup):
-    if soup.select_one("#captchacharacters, form[action*='validateCaptcha'], #auth-captcha-image"):
+    title=(text(soup.title) or "").lower()
+    if soup.select_one("#captchacharacters, form[action*='validateCaptcha'], #auth-captcha-image, form[action*='validatecaptcha']") or title in ("robot check","comprobación de robot","amazon captcha","amazon.es: robot check","amazon.es: comprobación de robot"):
         cooldown("interactive_validation_required",300);raise Failure("interactive_validation_required",retry_after_seconds=300)
     if soup.select_one("#ap_email,#signInSubmit,#ap_password"):raise Failure("authentication_required")
     return soup
@@ -68,11 +69,12 @@ def first(root,selectors):
     return None
 def clean_price(s):
     if not s: return None
-    x=re.search(r"(?:€\s*([0-9][0-9.,\s]*?)|([0-9][0-9.,\s]*?)\s*€|EUR\s*([0-9][0-9.,\s]*?))(?:\s|$|(?=€))",str(s).strip())
-    # Currency must be explicitly present, parse Spanish and English formats.
-    m=re.search(r"([0-9]+(?:[.,\s][0-9]+)*)",str(s).replace("\u00a0"," ").replace("\u202f"," "))
-    if not m or not ("€" in str(s) or "EUR" in str(s)): return None
-    n=m[1].replace(" ","")
+    raw=str(s).replace("\u00a0"," ").replace("\u202f"," ")
+    number=r"[0-9]+(?:[.,][0-9]+| [0-9]{3})*"
+    hits=re.findall(r"(?:€|EUR)\s*("+number+r")|("+number+r")\s*(?:€|EUR)",raw)
+    vals={ (x or y).replace(" ","") for x,y in hits}
+    if len(vals)!=1:return None
+    n=vals.pop()
     if "," in n and "." in n:
         n=n.replace(".","").replace(",",".") if n.rfind(",")>n.rfind(".") else n.replace(",","")
     elif "," in n:
@@ -147,7 +149,7 @@ def fetch(path,params=None,account=False):
     raise Failure("redirect_limit")
 def explicit_prime(root):
     # Badge means offer eligibility, not personal membership or free shipping.
-    if root.select_one("[aria-label='Prime'],i.a-icon-prime,.a-icon-prime,[aria-label*='Amazon Prime'],[data-csa-c-content-id='prime-badge']"):return True
+    if root and root.select_one("[aria-label='Prime'],i.a-icon-prime,.a-icon-prime,img[alt='Prime'],img[alt='Amazon Prime'],[data-csa-c-content-id='prime-badge']"):return True
     return None
 def review_count(root):
     for e in root.select("[aria-label]"):
@@ -159,22 +161,25 @@ def review_count(root):
 def delivery_fields(root):
     block=root.select_one("#mir-layout-DELIVERY_BLOCK,#deliveryBlockMessage,#mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE_LARGE")
     msg=text(block) if block else None
-    charge=None
+    options=[]
     if block:
-        # Require explicit shipping wording near a price; no inference from membership.
-        for el in block.select("[data-csa-c-delivery-price]"):
-            raw=el.get("data-csa-c-delivery-price") or text(el)
-            if raw and ("€" in raw or "EUR" in raw):
-                charge=clean_price(raw);break
-        if charge is None and msg:
-            m=re.search(r"(?:envío|entrega|shipping|delivery)\s*(?:por|de|:)?\s*([0-9][0-9.,]*\s*€)",msg,re.I)
-            if m:charge=clean_price(m[1])
-    date=None
-    if block:
-        for el in block.select("[data-csa-c-delivery-time], [data-csa-c-delivery-date]"):
+        for el in block.select("[data-csa-c-delivery-price],[data-csa-c-delivery-time],[data-csa-c-delivery-date]"):
+            raw=el.get("data-csa-c-delivery-price")
             date=el.get("data-csa-c-delivery-time") or el.get("data-csa-c-delivery-date")
-            if date:break
-    return {"delivery_text":msg,"delivery_date_text":date,"shipping_cost":charge,"personalized":False}
+            evidence=text(el)
+            conditional=bool(re.search(r"pedido[s]? (?:superior|de más|mínimo|elegible)|a partir de|con prime|miembros prime|orders? over|eligible order|prime members|minimum order|si compras",evidence or msg or "",re.I))
+            price=clean_price(raw)
+            if raw and raw.strip().upper() in ("FREE","GRATIS","0,00 €","0.00 EUR"):price={"amount":0.0,"currency":"EUR"}
+            item={"price":price,"date_text":date,"conditional":conditional,"evidence":evidence}
+            if (price is not None or date) and item not in options:options.append(item)
+        if not options and msg:
+            m=re.search(r"(?:envío|entrega|shipping|delivery)\s*(?:por|de|:)?\s*([0-9][0-9.,]*\s*€)",msg,re.I)
+            conditional=bool(re.search(r"pedido[s]? (?:superior|de más|mínimo|elegible)|a partir de|con prime|miembros prime|orders? over|eligible order|prime members|minimum order|si compras",msg,re.I))
+            if m:options.append({"price":clean_price(m[1]),"date_text":None,"conditional":conditional,"evidence":msg})
+    priced=[x for x in options if x["price"] is not None]
+    charge=priced[0]["price"] if len(priced)==1 and not priced[0]["conditional"] else None
+    dates=list(dict.fromkeys(x["date_text"] for x in options if x["date_text"]))
+    return {"delivery_text":msg,"delivery_date_text":dates[0] if len(dates)==1 else None,"shipping_cost":charge,"delivery_options":options,"personalized":False}
 def json_after(html,key):
     match=re.search(r'"'+re.escape(key)+r'"\s*:\s*',html)
     if match:
@@ -205,7 +210,9 @@ def fulfillment(soup):
     seller=first(soup,"#sellerProfileTriggerId,#merchantInfo")
     dispatch=first(soup,"#fulfillerInfoFeature_feature_div .offer-display-feature-text-message,#tabular-buybox [tabular-attribute-name='Ships from'] .tabular-buybox-text,#tabular-buybox [tabular-attribute-name='Envío desde'] .tabular-buybox-text")
     if seller and "Vendido por" in seller:seller=seller.split("Vendido por",1)[-1].strip()
-    return {"seller":seller,"ships_from":dispatch,"shipping_origin_country":None}
+    countries={"españa":"ES","spain":"ES","alemania":"DE","germany":"DE","francia":"FR","france":"FR","italia":"IT","italy":"IT","china":"CN","portugal":"PT","reino unido":"GB","united kingdom":"GB","estados unidos":"US","united states":"US"}
+    origin=countries.get((dispatch or "").strip().lower())
+    return {"seller":seller,"ships_from":dispatch,"shipping_origin_country":origin}
 def parse_search(soup):
     rows={}
     for el in soup.select('[data-component-type="s-search-result"]'):
@@ -236,8 +243,62 @@ def parse_product(soup,asin):
     mapped.extend({**v,"options":None,"price":None,"availability":None,"verified_offer":False} for v in variants if v["asin"] not in known)
     actual=offer_identity(soup,asin)
     exact=actual==asin
-    return {"status":"ok" if exact else "partial","asin":asin,"observed_asin":actual,"offer_verified":exact,"title":title,"url":BASE+"/dp/"+asin,"price":clean_price(regular) if exact else None,"subscription_price":clean_price(sub) if exact else None,"rating_text":rating,"review_count":integer(first(soup,"#acrCustomerReviewText")),"availability":first(soup,"#availability") if exact else None,**(fulfillment(soup) if exact else {"seller":None,"ships_from":None,"shipping_origin_country":None}),"prime_eligible":explicit_prime(soup.select_one("#buybox") or soup) if exact else None,"features":[text(x) for x in soup.select("#feature-bullets li") if text(x)][:15],"variants":mapped[:200],"variants_complete":False,**(delivery_fields(soup) if exact else {"delivery_text":None,"delivery_date_text":None,"shipping_cost":None,"personalized":False}),"warning":"Public listing, personalized delivery, variant offers and checkout price not verified unless explicitly stated."}
+    return {"status":"ok" if exact else "partial","asin":asin,"observed_asin":actual,"offer_verified":exact,"title":title,"url":BASE+"/dp/"+asin,"price":clean_price(regular) if exact else None,"subscription_price":clean_price(sub) if exact else None,"rating_text":rating,"review_count":integer(first(soup,"#acrCustomerReviewText")),"availability":first(soup,"#availability") if exact else None,**(fulfillment(soup) if exact else {"seller":None,"ships_from":None,"shipping_origin_country":None}),"prime_eligible":explicit_prime(soup.select_one("#buybox,#desktop_buybox,#buybox_feature_div")) if exact else None,"features":[text(x) for x in soup.select("#feature-bullets li") if text(x)][:15],"variants":mapped[:200],"variants_complete":False,**(delivery_fields(soup) if exact else {"delivery_text":None,"delivery_date_text":None,"shipping_cost":None,"delivery_options":[],"personalized":False}),"warning":"Public listing, personalized delivery, variant offers and checkout price not verified unless explicitly stated."}
 
+def session_verified(soup):
+    nav=first(soup,"#nav-link-accountList-nav-line-1")
+    if not nav or re.search(r"inicia sesión|identif[ií]cate|sign in|iniciar sesión|acceder|hello,? sign",nav,re.I):return False
+    return bool(re.match(r"^(hola|hello|hi),?\s+\S",nav,re.I))
+def authenticated_page(path):
+    soup=fetch(path,account=True)
+    if not session_verified(soup):raise Failure("authentication_not_verified")
+    return soup
+def js_required(soup):
+    # A missing selector alone does not establish that the site permits a browser retry.
+    return any(re.search(r"(?:enable|activate) javascript|(?:activa|habilita) (?:el )?javascript",text(n) or "",re.I) for n in soup.select("noscript"))
+def render_public(path,params=None):
+    if os.getenv("AMAZON_BROWSER_RENDER","0")!="1":raise Failure("browser_render_disabled")
+    url=BASE+path+("?"+urlencode(params) if params else "")
+    if not allowed(url):raise Failure("unexpected_redirect")
+    try:from playwright.sync_api import sync_playwright
+    except ImportError:raise Failure("browser_unavailable") from None
+    with _lock:
+        schedule()
+        try:
+            with sync_playwright() as pw:
+                browser=pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH","/usr/bin/chromium"),headless=True,chromium_sandbox=True)
+                try:
+                    context=browser.new_context(locale="es-ES",service_workers="block",accept_downloads=False)
+                    def route_handler(route):
+                        req=route.request; u=urlsplit(req.url)
+                        # No private sessions, forms, writes, external pages, or challenge requests.
+                        if req.method!="GET" or u.scheme!="https" or u.username or u.password:return route.abort()
+                        if req.is_navigation_request():
+                            return route.continue_() if allowed(req.url) else route.abort()
+                        host=u.hostname or ""
+                        if req.resource_type in ("script","stylesheet") and not re.search(r"captcha|challenge|signin|checkout",u.path,re.I) and (host.endswith(".media-amazon.com") or host.endswith(".ssl-images-amazon.com")):
+                            return route.continue_()
+                        return route.abort()
+                    context.route("**/*",route_handler)
+                    page=context.new_page()
+                    response=page.goto(url,wait_until="domcontentloaded",timeout=12000)
+                    if not response or not allowed(page.url):raise Failure("browser_navigation_not_verified")
+                    if response.status in (403,429,503):
+                        status={403:"upstream_forbidden",429:"upstream_rate_limited",503:"upstream_unavailable"}[response.status]
+                        cooldown(status,120);raise Failure(status,http_status=response.status,retry_after_seconds=120)
+                    if response.status!=200:raise Failure("upstream_http_error",http_status=response.status)
+                    page.wait_for_timeout(800)
+                    return inspect_page(BeautifulSoup(page.content(),"html.parser"))
+                finally:browser.close()
+        except Failure:raise
+        except Exception:raise Failure("browser_unavailable") from None
+def public_lookup(path,params,parser):
+    # Only a successfully received page explicitly requiring JS can invoke the renderer.
+    soup=fetch(path,params)
+    try:return {**parser(soup),"source":"http"}
+    except Failure as e:
+        if str(e) not in ("search_layout_not_verified","product_not_verified") or not js_required(soup):raise
+        return {**parser(render_public(path,params)),"source":"browser"}
 def parse_cart(soup):
     root=soup.select_one("#activeCartViewForm,#sc-active-cart,[data-name='Active Items']")
     empty=soup.select_one(".sc-your-amazon-cart-is-empty")
@@ -276,13 +337,14 @@ def parse_cart(soup):
     complete=bool(explicit_empty and not items) or bool(count is not None and skipped==0 and all_known and all_selected and known==count)
     return {"status":"ok" if complete else "partial","complete":complete,"scope":"active_cart","returned_lines":len(items),"known_quantity_sum":known,"reported_subtotal_quantity":count,"selected_quantity":selected_units if selected_known else None,"subtotal":clean_price(first(soup,"#sc-subtotal-amount-activecart .sc-price,#sc-subtotal-amount-activecart,#sc-subtotal-amount-buybox")),"items":items,"reason":None if complete else "full_cart_count_not_verified","warning":"Subtotal count may refer to selected units only; saved-for-later items excluded. Null means unverified."}
 def fail(e):return {"status":str(e) if isinstance(e,Failure) else "internal_error","complete":False,**(e.details if isinstance(e,Failure) else {})}
-def search_page(query,page):
-    soup=fetch("/s",{"k":query,"page":page})
+def parse_search_page(soup):
     rows=parse_search(soup)
     has_next=bool(soup.select_one("a.s-pagination-next:not(.s-pagination-disabled)"))
     if not rows and not re.search(r"no (?:hay|se han encontrado) resultados|no results for|no se encontraron resultados",text(soup) or "",re.I):
         raise Failure("search_layout_not_verified")
     return {"status":"ok","items":rows,"has_next":has_next}
+def search_page(query,page):
+    return public_lookup("/s",{"k":query,"page":page},parse_search_page)
 @mcp.tool(annotations=ANNOT)
 def search_products(query:str,max_price:float=0,limit:int=20,page:int=1,prime_only:bool=False,min_rating:float=0)->dict[str,Any]:
     """Public Amazon.es search; prices in EUR; verified Prime badge only, optional page. No account cookies."""
@@ -292,17 +354,21 @@ def search_products(query:str,max_price:float=0,limit:int=20,page:int=1,prime_on
         return {**d,"status":"ok" if rows else "no_verified_matches","marketplace":"ES","currency":"EUR","page":page,"matched_on_page":len(rows),"returned_items":min(limit,len(rows)),"items":rows[:limit]}
     except Exception as e:return fail(e)
 @mcp.tool(annotations=ANNOT)
-def get_product_details(asin:str)->dict[str,Any]:
-    """Read public product details for the exact Amazon.es ASIN. Unknown fields are null."""
+def get_product_details(asin:str,personalized:bool=False)->dict[str,Any]:
+    """Read exact Amazon.es ASIN. Explicit personalized=true uses an authorized session, never as an automatic fallback. Unknown fields are null."""
     if not asin_ok(asin):return {"status":"invalid_asin"}
-    try:return get_cached(("product",asin),lambda:parse_product(fetch("/dp/"+asin),asin))
+    try:
+        if personalized:
+            d=parse_product(authenticated_page("/dp/"+asin),asin)
+            return {**d,"personalized":d.get("offer_verified") is True,"cached":False,"source":"account_http","fetched_at":now_iso()}
+        return get_cached(("product",asin),lambda:public_lookup("/dp/"+asin,None,lambda soup:parse_product(soup,asin)))
     except Exception as e:return fail(e)
 @mcp.tool(annotations=ANNOT)
-def get_shipping_estimate(asin:str)->dict[str,Any]:
-    """Read public delivery evidence only; personalized shipping not confirmed."""
-    d=get_product_details(asin)
+def get_shipping_estimate(asin:str,personalized:bool=False)->dict[str,Any]:
+    """Read delivery evidence. Explicit personalized=true uses the user-authorized account; no cached private data."""
+    d=get_product_details(asin,personalized=personalized)
     if d.get("status")!="ok":return d
-    return {k:d.get(k) for k in ("asin","delivery_text","delivery_date_text","shipping_cost","personalized","prime_eligible","seller","ships_from","shipping_origin_country","fetched_at","cached")} | {"status":"ok" if d["delivery_text"] else "not_verified"}
+    return {k:d.get(k) for k in ("asin","delivery_text","delivery_date_text","shipping_cost","delivery_options","personalized","prime_eligible","seller","ships_from","shipping_origin_country","fetched_at","cached")} | {"status":"ok" if d["delivery_text"] else "not_verified"}
 @mcp.tool(annotations=ANNOT)
 def get_variant_details(asin:str)->dict[str,Any]:
     """Verify one exact child ASIN separately. No inferred price or stock from other variants."""
@@ -310,22 +376,21 @@ def get_variant_details(asin:str)->dict[str,Any]:
 @mcp.tool(annotations=ANNOT)
 def view_cart()->dict[str,Any]:
     """Read the authorized Amazon.es active cart from user-exported Cookie-Editor JSON. Never edits the cart."""
-    try:return parse_cart(fetch("/gp/cart/view.html",account=True))
+    try:return parse_cart(authenticated_page("/gp/cart/view.html"))
     except Exception as e:return fail(e)
 @mcp.tool(annotations=ANNOT)
 def login_status()->dict[str,Any]:
     """Check whether Amazon.es recognizes the user-exported session; no account name exposed."""
     try:
         soup=fetch("/gp/cart/view.html",account=True)
-        nav=first(soup,"#nav-link-accountList-nav-line-1")
-        signed_in=bool(nav and not re.search(r"inicia sesión|identifícate|sign in",nav,re.I))
+        signed_in=session_verified(soup)
         return {"status":"ok" if signed_in else "not_verified","authenticated":signed_in}
     except Exception as e:return fail(e)
 @mcp.tool(annotations=ANNOT)
 def get_orders()->dict[str,Any]:
     """Read recent visible order cards; no address, recipient, or payment fields."""
     try:
-        soup=fetch("/gp/css/order-history",account=True); rows=[]
+        soup=authenticated_page("/gp/css/order-history"); rows=[]
         for c in soup.select(".order-card"):
             items=[]
             for e in c.select(".item-box"):

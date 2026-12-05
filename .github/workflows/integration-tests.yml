@@ -9,5 +9,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t amazon-mcp-test integration
-      - run: docker run --rm --network none --entrypoint python amazon-mcp-test -m unittest -v test_v2
+      - run: docker build --target runtime -t amazon-mcp-test integration
+      - run: docker run --rm --network none --read-only --tmpfs /tmp --entrypoint python amazon-mcp-test -m unittest -v test_v2

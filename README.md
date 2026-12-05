@@ -1,3 +1,5 @@
+> **Read-only Amazon.es integration:** See [INTEGRATION.md](INTEGRATION.md) for the Dockerized Streamable HTTP V2, Auth Bridge JSON, tests, limitations and Dokploy setup. The original TypeScript project is retained below; its write tools are not exposed by the read-only integration.
+
 # Amazon MCP Server
 
 This server allows you to interact with Amazon's services using the MCP (Model Context Protocol) framework. This lets you use your Amazon account through ChatGPT or Claude AI interfaces.

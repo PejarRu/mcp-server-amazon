@@ -1,9 +1,12 @@
 services:
   amazon-mcp:
-    build: ./integration
+    build:
+      context: ./integration
+      target: runtime
     restart: unless-stopped
     environment:
       MCP_API_TOKEN: ${MCP_API_TOKEN:?Set a private token}
+      AMAZON_BROWSER_RENDER: "0"
       AMAZON_CREDENTIALS: ${AMAZON_CREDENTIALS:-/credentials/amazon-es.json}
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
