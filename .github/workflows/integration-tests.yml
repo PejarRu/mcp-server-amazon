@@ -1,0 +1,13 @@
+name: Read-only integration tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --target runtime -t amazon-mcp-test integration
+      - run: docker run --rm --network none --read-only --tmpfs /tmp --entrypoint python amazon-mcp-test -m unittest -v test_v2
