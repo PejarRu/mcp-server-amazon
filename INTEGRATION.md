@@ -28,3 +28,7 @@ Review counts are extracted only from explicit review labels or dedicated review
 
 ## Session diagnostics (HTTP 406)
 The account export must include a nonempty, unexpired `at-*` cookie applicable to the exact HTTPS cart URL; a guest `session-token` alone is not evidence of login. HTTP 406 is reported as `upstream_not_acceptable` and pauses requests for 300 seconds by default (or the upstream Retry-After). Authentication remains unknown rather than being reported as failed. No alternative automated access is attempted after a rejection. The browser renderer remains disabled in the default deployment. A local file passing validation does not prove that the upstream recognizes the session.
+
+
+## Manual browser cart snapshots
+The default cart source is `browser_snapshot`; see [browser-bridge](browser-bridge/README.md). It reads a user-initiated, sanitized snapshot, never makes an Amazon request, and returns source, age, coverage, and staleness. `login_status` reports browser evidence, not HTTP authentication. Other account HTTP queries are disabled in this mode. `AMAZON_CART_SOURCE=http` explicitly enables the existing HTTP path where permitted. No automatic fallback after an access restriction.
