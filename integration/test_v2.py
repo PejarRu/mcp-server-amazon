@@ -155,5 +155,34 @@ class V21Tests(unittest.TestCase):
   self.assertEqual(s.retry_seconds("7200"),7200)
   self.assertEqual(s.retry_seconds("invalid"),120)
   self.assertEqual(s.retry_seconds("1"),30)
+class SessionDiagnosticsTests(unittest.TestCase):
+ def setUp(self):
+  s._blocked_until=0;s._block_status=None
+  self.old_client=s._client;s._client=None
+ def tearDown(self):
+  if s._client:s._client.close()
+  s._client=self.old_client;s._blocked_until=0;s._block_status=None
+ def test_406_cooldown_no_retry(self):
+  import httpx
+  calls=[]
+  def respond(req):
+   calls.append(req.url.path);return httpx.Response(406,headers={"Retry-After":"600"})
+  original=httpx.Client
+  def factory(*args,**kwargs):return original(*args,transport=httpx.MockTransport(respond),**kwargs)
+  with patch.object(s.httpx,"Client",side_effect=factory),patch.object(s,"load_cookies",return_value={}):
+   d=s.login_status()
+   self.assertEqual(d["status"],"upstream_not_acceptable");self.assertIsNone(d["authenticated"]);self.assertEqual(d["http_status"],406);self.assertEqual(d["retry_after_seconds"],600)
+   self.assertEqual(s.view_cart()["status"],"upstream_cooldown")
+   self.assertEqual(len(calls),1)
+ def test_guest_token_alone_not_account(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d)/"c.json";p.write_text(json.dumps([{"domain":".amazon.es","name":"session-token","value":"fake","path":"/","session":True}]))
+   with self.assertRaises(s.Failure) as e:s.load_cookies(p)
+   self.assertEqual(e.exception.details["reason"],"no_valid_account_cookie")
+ def test_account_cookie_path_mismatch(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d)/"c.json";p.write_text(json.dumps([{"domain":".amazon.es","name":"at-test","value":"fake","path":"/other","session":True}]))
+   with self.assertRaises(s.Failure) as e:s.load_cookies(p)
+   self.assertEqual(e.exception.details["reason"],"account_cookie_not_applicable")
 if __name__=="__main__":unittest.main(verbosity=2)
 

@@ -119,8 +119,13 @@ def load_cookies(path=None):
         c=Cookie(0,name,val,None,False,domain,not row.get("hostOnly",not domain.startswith(".")),domain.startswith("."),path,True,bool(row.get("secure")),expires,expires is None,None,None,{"HttpOnly":None} if row.get("httpOnly") else {},False)
         if c.is_expired():continue
         jar.set_cookie(c)
-        if name.startswith("at-") or name=="session-token":login=True
-    if not login:raise Failure("authentication_required",reason="no_valid_session_cookie")
+        if name.startswith("at-") and val.strip():login=True
+    if not login:raise Failure("authentication_required",reason="no_valid_account_cookie")
+    # Verify an account cookie is applicable to the exact HTTPS cart URL, without sending a request.
+    with httpx.Client(cookies=jar,trust_env=False) as probe:
+        request=probe.build_request("GET",BASE+"/gp/cart/view.html")
+        names={part.split("=",1)[0].strip() for part in request.headers.get("cookie","").split(";") if "=" in part}
+    if not any(n.startswith("at-") for n in names):raise Failure("authentication_required",reason="account_cookie_not_applicable")
     return jar
 def allowed(url):
     p=urlsplit(url)
@@ -143,11 +148,12 @@ def fetch(path,params=None,account=False):
                     url=urljoin(url,r.headers.get("location",""))
                     if "/ap/signin" in url or "/ap/sign-in" in url:raise Failure("authentication_required")
                     continue
-                if r.status_code in (403,429,503):
-                    status={403:"upstream_forbidden",429:"upstream_rate_limited",503:"upstream_unavailable"}[r.status_code]
+                if r.status_code in (403,406,429,503):
+                    status={403:"upstream_forbidden",406:"upstream_not_acceptable",429:"upstream_rate_limited",503:"upstream_unavailable"}[r.status_code]
                     retry=r.headers.get("retry-after","")
-                    seconds=retry_seconds(retry)
-                    cooldown(status,seconds);raise Failure(status,http_status=r.status_code,retry_after_seconds=seconds)
+                    seconds=retry_seconds(retry,default=300 if r.status_code==406 else 120)
+                    cooldown(status,seconds)
+                    raise Failure(status,http_status=r.status_code,retry_after_seconds=seconds,account_request=account,authentication_verified=None if account else False)
                 r.raise_for_status()
                 if len(r.content)>12_000_000:raise Failure("response_too_large")
                 return inspect_page(BeautifulSoup(r.text,"html.parser"))
@@ -367,9 +373,10 @@ def render_public(path,params=None):
                     page=context.new_page()
                     response=page.goto(url,wait_until="domcontentloaded",timeout=12000)
                     if not response or not allowed(page.url):raise Failure("browser_navigation_not_verified")
-                    if response.status in (403,429,503):
-                        status={403:"upstream_forbidden",429:"upstream_rate_limited",503:"upstream_unavailable"}[response.status]
-                        cooldown(status,120);raise Failure(status,http_status=response.status,retry_after_seconds=120)
+                    if response.status in (403,406,429,503):
+                        status={403:"upstream_forbidden",406:"upstream_not_acceptable",429:"upstream_rate_limited",503:"upstream_unavailable"}[response.status]
+                        seconds=retry_seconds(response.headers.get("retry-after"),default=300 if response.status==406 else 120)
+                        cooldown(status,seconds);raise Failure(status,http_status=response.status,retry_after_seconds=seconds)
                     if response.status!=200:raise Failure("upstream_http_error",http_status=response.status)
                     page.wait_for_timeout(800)
                     return inspect_page(BeautifulSoup(page.content(),"html.parser"))
@@ -501,8 +508,10 @@ def login_status()->dict[str,Any]:
     try:
         soup=fetch("/gp/cart/view.html",account=True)
         signed_in=session_verified(soup)
-        return {"status":"ok" if signed_in else "not_verified","authenticated":signed_in}
-    except Exception as e:return fail(e)
+        return {"status":"ok" if signed_in else "not_verified","authenticated":True if signed_in else None,"credentials_loaded":True}
+    except Exception as e:
+        result=fail(e)
+        return {**result,"authenticated":None,"credentials_loaded":True if result.get("account_request") is True else None}
 @mcp.tool(annotations=ANNOT)
 def get_orders()->dict[str,Any]:
     """Read recent visible order cards; no address, recipient, or payment fields."""
