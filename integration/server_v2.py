@@ -7,6 +7,7 @@ from datetime import datetime,timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from cart_snapshot import read_snapshot
+from account_browser import read_cart as browser_read_cart
 from http.cookiejar import Cookie,CookieJar
 from urllib.parse import urljoin,urlsplit,urlencode
 from typing import Any
@@ -341,7 +342,7 @@ def session_verified(soup):
     if not nav or re.search(r"inicia sesión|identif[ií]cate|sign in|iniciar sesión|acceder|hello,? sign",nav,re.I):return False
     return bool(re.match(r"^(hola|hello|hi),?\s+\S",nav,re.I))
 def authenticated_page(path):
-    if os.getenv("AMAZON_CART_SOURCE","browser_snapshot")=="browser_snapshot":raise Failure("account_http_disabled",reason="manual_browser_snapshot_mode")
+    if os.getenv("AMAZON_CART_SOURCE","browser")!="http":raise Failure("account_http_disabled",reason="account_browser_cart_only")
     soup=fetch(path,account=True)
     if not session_verified(soup):raise Failure("authentication_not_verified")
     return soup
@@ -499,16 +500,36 @@ def get_shipping_estimate(asin:str,personalized:bool=False)->dict[str,Any]:
 def get_variant_details(asin:str,personalized:bool=False)->dict[str,Any]:
     """Verify one exact child ASIN separately. No inferred price or stock from other variants."""
     return get_product_details(asin,personalized=personalized)
+def live_browser_cart():
+    with _lock:
+        try:
+            jar=load_cookies()
+            schedule()
+            result=browser_read_cart(jar)
+            header=result.pop("retry_after_header",None)
+            status=result.get("status")
+            if status in ("upstream_forbidden","upstream_not_acceptable","upstream_rate_limited","upstream_unavailable","interactive_validation_required"):
+                seconds=retry_seconds(header,default=300)
+                cooldown(status,seconds);result["retry_after_seconds"]=seconds
+            return {**result,"source":"account_browser","live":status in ("ok","partial"),"fetched_at":now_iso(),"cached":False}
+        except Exception as e:return {**fail(e),"source":"account_browser","live":False}
 @mcp.tool(annotations=ANNOT)
 def view_cart()->dict[str,Any]:
-    """Read the active cart via a manually captured browser snapshot (or explicit HTTP configuration). Returns capture age; never modifies the cart."""
-    if os.getenv("AMAZON_CART_SOURCE","browser_snapshot")=="browser_snapshot":return read_snapshot()
+    """Read authorized Amazon.es cart live via sandboxed Chromium, bounded scrolling and selected-unit reconciliation. No cart edits."""
+    mode=os.getenv("AMAZON_CART_SOURCE","browser")
+    if mode=="browser":return live_browser_cart()
+    if mode=="browser_snapshot":return read_snapshot()
+    if mode!="http":return {"status":"invalid_cart_source","complete":False}
     try:return parse_cart(authenticated_page("/gp/cart/view.html"))
     except Exception as e:return fail(e)
 @mcp.tool(annotations=ANNOT)
 def login_status()->dict[str,Any]:
-    """Report browser snapshot status or check the explicitly configured HTTP session."""
-    if os.getenv("AMAZON_CART_SOURCE","browser_snapshot")=="browser_snapshot":
+    """Check account recognition via the configured cart source; no account name exposed."""
+    mode=os.getenv("AMAZON_CART_SOURCE","browser")
+    if mode=="browser":
+        d=live_browser_cart()
+        return {k:d.get(k) for k in ("status","authenticated","source","live","http_status","fetched_at","reason","retry_after_seconds")}
+    if mode=="browser_snapshot":
         d=read_snapshot()
         return {"status":d["status"],"authenticated":None,"http_authentication_verified":False,"browser_session_observed":d.get("browser_session_observed",False),"captured_at":d.get("captured_at"),"age_seconds":d.get("age_seconds"),"source":"browser_snapshot","live":False}
     try:

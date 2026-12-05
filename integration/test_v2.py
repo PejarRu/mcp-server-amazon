@@ -208,5 +208,22 @@ class BrowserSnapshotTests(unittest.TestCase):
   d=self.sample();d["reported_subtotal_quantity"]=3
   with tempfile.TemporaryDirectory() as tmp:
    p=Path(tmp)/"cart.json";atomic_write(d,p);self.assertFalse(read_snapshot(p)["complete"])
+class LiveBrowserTests(unittest.TestCase):
+ def setUp(self):s._blocked_until=0;s._block_status=None
+ def tearDown(self):s._blocked_until=0;s._block_status=None
+ def test_browser_mode_no_http_fallback(self):
+  with patch.dict(s.os.environ,{"AMAZON_CART_SOURCE":"browser"}),patch.object(s,"load_cookies",return_value=[]),patch.object(s,"schedule"),patch.object(s,"browser_read_cart",return_value={"status":"ok","authenticated":True,"complete":True,"items":[]}),patch.object(s,"fetch") as f:
+   self.assertEqual(s.view_cart()["source"],"account_browser")
+   self.assertTrue(s.login_status()["authenticated"])
+   self.assertEqual(s.get_orders()["status"],"account_http_disabled")
+   f.assert_not_called()
+ def test_browser_rejection_stops(self):
+  with patch.dict(s.os.environ,{"AMAZON_CART_SOURCE":"browser"}),patch.object(s,"load_cookies",return_value=[]),patch.object(s,"browser_read_cart",return_value={"status":"upstream_not_acceptable","http_status":406,"retry_after_header":"600","complete":False}) as b:
+   d=s.view_cart();self.assertEqual(d["retry_after_seconds"],600);self.assertEqual(s.view_cart()["status"],"upstream_cooldown");self.assertEqual(b.call_count,1)
+ def test_network_allowlist(self):
+  from account_browser import permitted
+  self.assertTrue(permitted("GET","https://www.amazon.es/gp/cart/view.html",True,"document"))
+  for method,url,nav,res in [("POST","https://www.amazon.es/gp/cart/view.html",False,"xhr"),("GET","https://www.amazon.es/checkout",True,"document"),("GET","https://www.amazon.es.evil.test/gp/cart/view.html",True,"document"),("GET","https://www.amazon.es/gp/cart/view.html",False,"xhr")]:
+   self.assertFalse(permitted(method,url,nav,res))
 if __name__=="__main__":unittest.main(verbosity=2)
 
