@@ -77,7 +77,7 @@ class V2Tests(unittest.TestCase):
    with self.assertRaises(s.Failure):s.search_page("test",1)
    render.assert_not_called()
  def test_guest_cart_not_authenticated(self):
-  with patch.object(s,"fetch",return_value=html('<div id="nav-link-accountList-nav-line-1">Hola, identifícate</div><div class="sc-your-amazon-cart-is-empty"></div>')):
+  with patch.dict(s.os.environ,{"AMAZON_CART_SOURCE":"http"}),patch.object(s,"fetch",return_value=html('<div id="nav-link-accountList-nav-line-1">Hola, identifícate</div><div class="sc-your-amazon-cart-is-empty"></div>')):
    self.assertEqual(s.view_cart()["status"],"authentication_not_verified")
  def test_price_near_currency(self):
   self.assertEqual(s.clean_price("2 unidades, 19,99 €")["amount"],19.99)
@@ -169,7 +169,7 @@ class SessionDiagnosticsTests(unittest.TestCase):
    calls.append(req.url.path);return httpx.Response(406,headers={"Retry-After":"600"})
   original=httpx.Client
   def factory(*args,**kwargs):return original(*args,transport=httpx.MockTransport(respond),**kwargs)
-  with patch.object(s.httpx,"Client",side_effect=factory),patch.object(s,"load_cookies",return_value={}):
+  with patch.dict(s.os.environ,{"AMAZON_CART_SOURCE":"http"}),patch.object(s.httpx,"Client",side_effect=factory),patch.object(s,"load_cookies",return_value={}):
    d=s.login_status()
    self.assertEqual(d["status"],"upstream_not_acceptable");self.assertIsNone(d["authenticated"]);self.assertEqual(d["http_status"],406);self.assertEqual(d["retry_after_seconds"],600)
    self.assertEqual(s.view_cart()["status"],"upstream_cooldown")
@@ -184,5 +184,29 @@ class SessionDiagnosticsTests(unittest.TestCase):
    p=Path(d)/"c.json";p.write_text(json.dumps([{"domain":".amazon.es","name":"at-test","value":"fake","path":"/other","session":True}]))
    with self.assertRaises(s.Failure) as e:s.load_cookies(p)
    self.assertEqual(e.exception.details["reason"],"account_cookie_not_applicable")
+class BrowserSnapshotTests(unittest.TestCase):
+ def sample(self):
+  from datetime import datetime,timezone
+  return {"version":1,"captured_at":datetime.now(timezone.utc).isoformat(),"marketplace":"ES","signed_in":True,"items":[{"asin":"B012345678","title":"Cable","quantity":2,"selected":True,"unit_price":{"amount":2.5,"currency":"EUR"},"availability":None,"prime_eligible":None}],"reported_subtotal_quantity":2,"subtotal":{"amount":5,"currency":"EUR"},"explicit_empty":False,"skipped":0,"more_visible":False}
+ def test_snapshot_and_stale(self):
+  from cart_snapshot import atomic_write,read_snapshot
+  from datetime import datetime,timezone,timedelta
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d)/"cart.json";atomic_write(self.sample(),p)
+   a=read_snapshot(p);self.assertTrue(a["complete"]);self.assertFalse(a["live"]);self.assertEqual(a["subtotal"]["amount"],5)
+   b=read_snapshot(p,datetime.now(timezone.utc)+timedelta(minutes=16));self.assertEqual(b["status"],"stale_snapshot");self.assertFalse(b["complete"])
+ def test_snapshot_no_http(self):
+  with patch.dict(s.os.environ,{"AMAZON_CART_SOURCE":"browser_snapshot"}),patch.object(s,"read_snapshot",return_value={"status":"browser_snapshot_required","complete":False}),patch.object(s,"fetch") as f:
+   self.assertEqual(s.view_cart()["status"],"browser_snapshot_required");self.assertIsNone(s.login_status()["authenticated"])
+   self.assertEqual(s.get_orders()["status"],"account_http_disabled");f.assert_not_called()
+ def test_snapshot_reject_extra_fields(self):
+  from cart_snapshot import validate
+  d=self.sample();d["cookies"]={}
+  with self.assertRaises(ValueError):validate(d)
+ def test_snapshot_partial_count(self):
+  from cart_snapshot import atomic_write,read_snapshot
+  d=self.sample();d["reported_subtotal_quantity"]=3
+  with tempfile.TemporaryDirectory() as tmp:
+   p=Path(tmp)/"cart.json";atomic_write(d,p);self.assertFalse(read_snapshot(p)["complete"])
 if __name__=="__main__":unittest.main(verbosity=2)
 

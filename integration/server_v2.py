@@ -6,6 +6,7 @@ from collections import OrderedDict
 from datetime import datetime,timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from cart_snapshot import read_snapshot
 from http.cookiejar import Cookie,CookieJar
 from urllib.parse import urljoin,urlsplit,urlencode
 from typing import Any
@@ -340,6 +341,7 @@ def session_verified(soup):
     if not nav or re.search(r"inicia sesión|identif[ií]cate|sign in|iniciar sesión|acceder|hello,? sign",nav,re.I):return False
     return bool(re.match(r"^(hola|hello|hi),?\s+\S",nav,re.I))
 def authenticated_page(path):
+    if os.getenv("AMAZON_CART_SOURCE","browser_snapshot")=="browser_snapshot":raise Failure("account_http_disabled",reason="manual_browser_snapshot_mode")
     soup=fetch(path,account=True)
     if not session_verified(soup):raise Failure("authentication_not_verified")
     return soup
@@ -499,12 +501,16 @@ def get_variant_details(asin:str,personalized:bool=False)->dict[str,Any]:
     return get_product_details(asin,personalized=personalized)
 @mcp.tool(annotations=ANNOT)
 def view_cart()->dict[str,Any]:
-    """Read the authorized Amazon.es active cart from user-exported Cookie-Editor JSON. Never edits the cart."""
+    """Read the active cart via a manually captured browser snapshot (or explicit HTTP configuration). Returns capture age; never modifies the cart."""
+    if os.getenv("AMAZON_CART_SOURCE","browser_snapshot")=="browser_snapshot":return read_snapshot()
     try:return parse_cart(authenticated_page("/gp/cart/view.html"))
     except Exception as e:return fail(e)
 @mcp.tool(annotations=ANNOT)
 def login_status()->dict[str,Any]:
-    """Check whether Amazon.es recognizes the user-exported session; no account name exposed."""
+    """Report browser snapshot status or check the explicitly configured HTTP session."""
+    if os.getenv("AMAZON_CART_SOURCE","browser_snapshot")=="browser_snapshot":
+        d=read_snapshot()
+        return {"status":d["status"],"authenticated":None,"http_authentication_verified":False,"browser_session_observed":d.get("browser_session_observed",False),"captured_at":d.get("captured_at"),"age_seconds":d.get("age_seconds"),"source":"browser_snapshot","live":False}
     try:
         soup=fetch("/gp/cart/view.html",account=True)
         signed_in=session_verified(soup)
