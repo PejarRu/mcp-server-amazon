@@ -2,12 +2,12 @@ services:
   amazon-mcp:
     build:
       context: ./integration
-      target: runtime
+      target: live-browser
     restart: unless-stopped
     environment:
       MCP_API_TOKEN: ${MCP_API_TOKEN:?Set a private token}
       AMAZON_BROWSER_RENDER: "0"
-      AMAZON_CART_SOURCE: ${AMAZON_CART_SOURCE:-browser_snapshot}
+      AMAZON_CART_SOURCE: browser
       AMAZON_CREDENTIALS: ${AMAZON_CREDENTIALS:-/credentials/amazon-es.json}
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
@@ -15,13 +15,18 @@ services:
       - "127.0.0.1:${MCP_LOCAL_PORT:-38474}:8080"
     volumes:
       - amazon_credentials:/credentials:ro
+    init: true
     read_only: true
     tmpfs:
-      - /tmp:size=32m
+      - /tmp:rw,size=256m
+    shm_size: 256m
     cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    mem_limit: 384m
-    pids_limit: 100
+    cap_add: [SYS_CHROOT]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./integration/seccomp_profile.json
+    mem_limit: 1024m
+    pids_limit: 160
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=3)"]
       interval: 30s
