@@ -218,3 +218,10 @@ amazonCookies.json
 mocks/*_202*.html
 mocks/*_202*.txt
 !mcp-server-amazon.log
+# Private integration deployment
+.env
+.env.*
+credentials/
+**/amazon-es.json
+**/amazonCookies.json
+**/*cookies*.json
