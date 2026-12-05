@@ -1,7 +1,7 @@
 """Read-only Amazon Spain MCP; parser design adapted from rigwild/justinritchie mcp-server-amazon (MIT).
 Uses user-authorized Cookie-Editor JSON, never writes it. Optional sandboxed public-page rendering; no checkout automation.
 """
-import os,json,re,math,hmac,logging,time,threading,copy
+import os,json,re,math,hmac,logging,time,threading,copy,asyncio
 from collections import OrderedDict
 from datetime import datetime,timezone
 from email.utils import parsedate_to_datetime
@@ -513,7 +513,6 @@ def live_browser_cart():
                 cooldown(status,seconds);result["retry_after_seconds"]=seconds
             return {**result,"source":"account_browser","live":status in ("ok","partial"),"fetched_at":now_iso(),"cached":False}
         except Exception as e:return {**fail(e),"source":"account_browser","live":False}
-@mcp.tool(annotations=ANNOT)
 def view_cart()->dict[str,Any]:
     """Read authorized Amazon.es cart live via sandboxed Chromium, bounded scrolling and selected-unit reconciliation. No cart edits."""
     mode=os.getenv("AMAZON_CART_SOURCE","browser")
@@ -522,7 +521,6 @@ def view_cart()->dict[str,Any]:
     if mode!="http":return {"status":"invalid_cart_source","complete":False}
     try:return parse_cart(authenticated_page("/gp/cart/view.html"))
     except Exception as e:return fail(e)
-@mcp.tool(annotations=ANNOT)
 def login_status()->dict[str,Any]:
     """Check account recognition via the configured cart source; no account name exposed."""
     mode=os.getenv("AMAZON_CART_SOURCE","browser")
@@ -539,6 +537,14 @@ def login_status()->dict[str,Any]:
     except Exception as e:
         result=fail(e)
         return {**result,"authenticated":None,"credentials_loaded":True if result.get("account_request") is True else None}
+@mcp.tool(name="view_cart",annotations=ANNOT)
+async def view_cart_tool()->dict[str,Any]:
+    """Read the authorized Amazon.es cart live via sandboxed Chromium, bounded scrolling and selected-unit reconciliation. Never changes the cart."""
+    return await asyncio.to_thread(view_cart)
+@mcp.tool(name="login_status",annotations=ANNOT)
+async def login_status_tool()->dict[str,Any]:
+    """Check account recognition via the configured cart source; no account name exposed."""
+    return await asyncio.to_thread(login_status)
 @mcp.tool(annotations=ANNOT)
 def get_orders()->dict[str,Any]:
     """Read recent visible order cards; no address, recipient, or payment fields."""
